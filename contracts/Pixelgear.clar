@@ -23,8 +23,17 @@
 (define-constant err-guild-name-taken (err u112))
 (define-constant err-insufficient-guild-funds (err u113))
 (define-constant err-invalid-guild-name (err u114))
+(define-constant err-invalid-recipe (err u115))
+(define-constant err-recipe-not-found (err u116))
+(define-constant err-insufficient-materials (err u117))
+(define-constant err-crafting-failed (err u118))
+(define-constant err-recipe-exists (err u119))
+(define-constant err-invalid-fusion (err u120))
+(define-constant err-max-level-reached (err u121))
 
 (define-data-var last-token-id uint u0)
+(define-data-var last-recipe-id uint u0)
+(define-data-var crafting-fee uint u1000000)
 (define-data-var last-guild-id uint u0)
 (define-data-var contract-uri (optional (string-utf8 256)) none)
 
@@ -73,6 +82,39 @@
 (define-map guild-vault uint (list 20 uint))
 
 (define-map guild-names (string-ascii 32) uint)
+
+(define-map crafting-recipes uint {
+    name: (string-ascii 64),
+    required-materials: (list 5 uint),
+    output-rarity: (string-ascii 16),
+    success-rate: uint,
+    min-level: uint,
+    stat-bonus: {
+        attack-bonus: uint,
+        defense-bonus: uint,
+        level-bonus: uint
+    },
+    active: bool
+})
+
+(define-map fusion-combinations {rarity-1: (string-ascii 16), rarity-2: (string-ascii 16)} {
+    result-rarity: (string-ascii 16),
+    success-rate: uint,
+    stat-multiplier: uint
+})
+
+(define-map crafting-history principal {
+    total-crafts: uint,
+    successful-crafts: uint,
+    last-craft-time: uint,
+    experience: uint
+})
+
+(define-map gear-enhancement uint {
+    enhancement-level: uint,
+    enhancement-bonus: uint,
+    last-enhanced: uint
+})
 
 (define-public (mint-gear (recipient principal) (name (string-ascii 64)) (description (string-ascii 256)) (image (string-ascii 256)) (rarity (string-ascii 16)) (attack uint) (defense uint) (durability uint) (level uint))
     (let ((token-id (+ (var-get last-token-id) u1)))
@@ -370,6 +412,249 @@
     )
 )
 
+(define-public (create-recipe (name (string-ascii 64)) (materials (list 5 uint)) (output-rarity (string-ascii 16)) (success-rate uint) (min-level uint) (attack-bonus uint) (defense-bonus uint) (level-bonus uint))
+    (let ((recipe-id (+ (var-get last-recipe-id) u1)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (and (>= success-rate u1) (<= success-rate u100)) err-invalid-recipe)
+        (asserts! (> (len materials) u0) err-invalid-recipe)
+        (map-set crafting-recipes recipe-id {
+            name: name,
+            required-materials: materials,
+            output-rarity: output-rarity,
+            success-rate: success-rate,
+            min-level: min-level,
+            stat-bonus: {
+                attack-bonus: attack-bonus,
+                defense-bonus: defense-bonus,
+                level-bonus: level-bonus
+            },
+            active: true
+        })
+        (var-set last-recipe-id recipe-id)
+        (ok recipe-id)
+    )
+)
+
+(define-public (craft-gear (recipe-id uint) (material-tokens (list 5 uint)))
+    (let (
+        (recipe (unwrap! (map-get? crafting-recipes recipe-id) err-recipe-not-found))
+        (required-materials (get required-materials recipe))
+        (user-history (default-to {total-crafts: u0, successful-crafts: u0, last-craft-time: u0, experience: u0} (map-get? crafting-history tx-sender)))
+        (random-seed (+ burn-block-height (get total-crafts user-history)))
+        (success-chance (get success-rate recipe))
+        (craft-success (< (mod random-seed u100) success-chance))
+    )
+        (asserts! (get active recipe) err-invalid-recipe)
+        (asserts! (>= (get experience user-history) (get min-level recipe)) err-insufficient-materials)
+        (asserts! (is-eq (len material-tokens) (len required-materials)) err-insufficient-materials)
+        (try! (validate-materials material-tokens required-materials))
+        (try! (stx-transfer? (var-get crafting-fee) tx-sender contract-owner))
+        (try! (burn-materials material-tokens))
+        (map-set crafting-history tx-sender (merge user-history {
+            total-crafts: (+ (get total-crafts user-history) u1),
+            successful-crafts: (if craft-success (+ (get successful-crafts user-history) u1) (get successful-crafts user-history)),
+            last-craft-time: burn-block-height,
+            experience: (+ (get experience user-history) u1)
+        }))
+        (if craft-success
+            (let (
+                (new-token-id (+ (var-get last-token-id) u1))
+                (base-stats (calculate-crafted-stats material-tokens))
+                (bonus-stats (get stat-bonus recipe))
+                (final-attack (+ (get attack base-stats) (get attack-bonus bonus-stats)))
+                (final-defense (+ (get defense base-stats) (get defense-bonus bonus-stats)))
+                (final-level (+ (get level base-stats) (get level-bonus bonus-stats)))
+            )
+                (try! (nft-mint? pixelgear new-token-id tx-sender))
+                (map-set token-metadata new-token-id {
+                    name: (get name recipe),
+                    description: "Crafted gear with enhanced properties",
+                    image: "crafted-gear.png",
+                    rarity: (get output-rarity recipe),
+                    game-stats: {
+                        attack: final-attack,
+                        defense: final-defense,
+                        durability: u100,
+                        level: final-level
+                    }
+                })
+                (var-set last-token-id new-token-id)
+                (update-user-inventory tx-sender new-token-id)
+                (ok new-token-id)
+            )
+            err-crafting-failed
+        )
+    )
+)
+
+(define-public (fuse-gear (token-1 uint) (token-2 uint))
+    (let (
+        (owner-1 (unwrap! (nft-get-owner? pixelgear token-1) err-token-not-found))
+        (owner-2 (unwrap! (nft-get-owner? pixelgear token-2) err-token-not-found))
+        (metadata-1 (unwrap! (map-get? token-metadata token-1) err-token-not-found))
+        (metadata-2 (unwrap! (map-get? token-metadata token-2) err-token-not-found))
+        (rarity-1 (get rarity metadata-1))
+        (rarity-2 (get rarity metadata-2))
+        (fusion-key {rarity-1: rarity-1, rarity-2: rarity-2})
+        (fusion-alt-key {rarity-1: rarity-2, rarity-2: rarity-1})
+        (fusion-config (match (map-get? fusion-combinations fusion-key)
+            config config
+            (unwrap! (map-get? fusion-combinations fusion-alt-key) err-invalid-fusion)
+        ))
+        (stats-1 (get game-stats metadata-1))
+        (stats-2 (get game-stats metadata-2))
+        (user-history (default-to {total-crafts: u0, successful-crafts: u0, last-craft-time: u0, experience: u0} (map-get? crafting-history tx-sender)))
+        (random-seed (+ burn-block-height token-1 token-2))
+        (fusion-success (< (mod random-seed u100) (get success-rate fusion-config)))
+    )
+        (asserts! (is-eq tx-sender owner-1) err-not-token-owner)
+        (asserts! (is-eq tx-sender owner-2) err-not-token-owner)
+        (asserts! (not (is-eq token-1 token-2)) err-invalid-fusion)
+        (try! (stx-transfer? (* (var-get crafting-fee) u2) tx-sender contract-owner))
+        (try! (nft-burn? pixelgear token-1 tx-sender))
+        (try! (nft-burn? pixelgear token-2 tx-sender))
+        (remove-from-inventory tx-sender token-1)
+        (remove-from-inventory tx-sender token-2)
+        (map-set crafting-history tx-sender (merge user-history {
+            total-crafts: (+ (get total-crafts user-history) u1),
+            successful-crafts: (if fusion-success (+ (get successful-crafts user-history) u1) (get successful-crafts user-history)),
+            last-craft-time: burn-block-height,
+            experience: (+ (get experience user-history) u2)
+        }))
+        (if fusion-success
+            (let (
+                (new-token-id (+ (var-get last-token-id) u1))
+                (multiplier (get stat-multiplier fusion-config))
+                (fused-attack (* (+ (get attack stats-1) (get attack stats-2)) multiplier))
+                (fused-defense (* (+ (get defense stats-1) (get defense stats-2)) multiplier))
+                (fused-level (+ (get level stats-1) (get level stats-2)))
+            )
+                (try! (nft-mint? pixelgear new-token-id tx-sender))
+                (map-set token-metadata new-token-id {
+                    name: "Fused Gear",
+                    description: "Powerful gear created through fusion",
+                    image: "fused-gear.png",
+                    rarity: (get result-rarity fusion-config),
+                    game-stats: {
+                        attack: (/ fused-attack u100),
+                        defense: (/ fused-defense u100),
+                        durability: u100,
+                        level: fused-level
+                    }
+                })
+                (var-set last-token-id new-token-id)
+                (update-user-inventory tx-sender new-token-id)
+                (ok new-token-id)
+            )
+            err-crafting-failed
+        )
+    )
+)
+
+(define-public (enhance-gear (token-id uint))
+    (let (
+        (owner (unwrap! (nft-get-owner? pixelgear token-id) err-token-not-found))
+        (metadata (unwrap! (map-get? token-metadata token-id) err-token-not-found))
+        (enhancement (default-to {enhancement-level: u0, enhancement-bonus: u0, last-enhanced: u0} (map-get? gear-enhancement token-id)))
+        (current-level (get enhancement-level enhancement))
+        (enhancement-cost (* (var-get crafting-fee) (+ current-level u1)))
+        (stats (get game-stats metadata))
+        (success-rate (- u95 (* current-level u5)))
+        (random-seed (+ burn-block-height token-id))
+        (enhancement-success (< (mod random-seed u100) success-rate))
+    )
+        (asserts! (is-eq tx-sender owner) err-not-token-owner)
+        (asserts! (< current-level u10) err-max-level-reached)
+        (try! (stx-transfer? enhancement-cost tx-sender contract-owner))
+        (if enhancement-success
+            (let (
+                (new-level (+ current-level u1))
+                (bonus-per-level u5)
+                (new-bonus (+ (get enhancement-bonus enhancement) bonus-per-level))
+            )
+                (map-set gear-enhancement token-id {
+                    enhancement-level: new-level,
+                    enhancement-bonus: new-bonus,
+                    last-enhanced: burn-block-height
+                })
+                (map-set token-metadata token-id (merge metadata {
+                    game-stats: {
+                        attack: (+ (get attack stats) new-bonus),
+                        defense: (+ (get defense stats) new-bonus),
+                        durability: (get durability stats),
+                        level: (+ (get level stats) new-level)
+                    }
+                }))
+                (ok new-level)
+            )
+            err-crafting-failed
+        )
+    )
+)
+
+(define-public (setup-fusion-combination (rarity-1 (string-ascii 16)) (rarity-2 (string-ascii 16)) (result-rarity (string-ascii 16)) (success-rate uint) (stat-multiplier uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (and (>= success-rate u1) (<= success-rate u100)) err-invalid-fusion)
+        (asserts! (and (>= stat-multiplier u100) (<= stat-multiplier u300)) err-invalid-fusion)
+        (map-set fusion-combinations {rarity-1: rarity-1, rarity-2: rarity-2} {
+            result-rarity: result-rarity,
+            success-rate: success-rate,
+            stat-multiplier: stat-multiplier
+        })
+        (ok true)
+    )
+)
+
+(define-private (validate-materials (provided (list 5 uint)) (required (list 5 uint)))
+    (if (is-eq (len provided) (len required))
+        (fold check-material-ownership required (ok true))
+        err-insufficient-materials
+    )
+)
+
+(define-private (check-material-ownership (material-id uint) (result (response bool uint)))
+    (match result
+        success (match (nft-get-owner? pixelgear material-id)
+            owner (if (is-eq tx-sender owner) (ok true) err-not-token-owner)
+            (err u104)
+        )
+        error (err error)
+    )
+)
+
+(define-private (burn-materials (materials (list 5 uint)))
+    (fold burn-single-material materials (ok true))
+)
+
+(define-private (burn-single-material (token-id uint) (result (response bool uint)))
+    (match result
+        success (begin
+            (try! (nft-burn? pixelgear token-id tx-sender))
+            (remove-from-inventory tx-sender token-id)
+            (ok true)
+        )
+        error (err error)
+    )
+)
+
+(define-private (calculate-crafted-stats (materials (list 5 uint)))
+    (fold combine-material-stats materials {attack: u0, defense: u0, level: u0})
+)
+
+(define-private (combine-material-stats (token-id uint) (accumulated {attack: uint, defense: uint, level: uint}))
+    (match (map-get? token-metadata token-id)
+        metadata (let ((stats (get game-stats metadata)))
+            {
+                attack: (+ (get attack accumulated) (/ (get attack stats) u5)),
+                defense: (+ (get defense accumulated) (/ (get defense stats) u5)),
+                level: (+ (get level accumulated) (/ (get level stats) u5))
+            }
+        )
+        accumulated
+    )
+)
+
 (define-private (update-user-inventory (user principal) (token-id uint))
     (let (
         (current-inventory (default-to (list) (map-get? user-inventory user)))
@@ -442,6 +727,44 @@
     )
 )
 
+(define-read-only (get-crafting-recipe (recipe-id uint))
+    (ok (map-get? crafting-recipes recipe-id))
+)
+
+(define-read-only (get-fusion-combination (rarity-1 (string-ascii 16)) (rarity-2 (string-ascii 16)))
+    (ok (map-get? fusion-combinations {rarity-1: rarity-1, rarity-2: rarity-2}))
+)
+
+(define-read-only (get-crafting-history (user principal))
+    (ok (map-get? crafting-history user))
+)
+
+(define-read-only (get-gear-enhancement (token-id uint))
+    (ok (map-get? gear-enhancement token-id))
+)
+
+(define-read-only (get-crafting-fee)
+    (ok (var-get crafting-fee))
+)
+
+(define-read-only (get-last-recipe-id)
+    (ok (var-get last-recipe-id))
+)
+
+(define-read-only (get-crafting-stats (user principal))
+    (match (map-get? crafting-history user)
+        history (ok (some {
+            total-crafts: (get total-crafts history),
+            successful-crafts: (get successful-crafts history),
+            success-rate: (if (> (get total-crafts history) u0) 
+                (/ (* (get successful-crafts history) u100) (get total-crafts history)) 
+                u0),
+            experience: (get experience history)
+        }))
+        (ok none)
+    )
+)
+
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
 )
@@ -487,3 +810,5 @@
         contract-uri: (var-get contract-uri)
     })
 )
+
+
