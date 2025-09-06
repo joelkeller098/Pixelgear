@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Pixelgear.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.battle-arena]
+path = 'contracts/battle-arena.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
